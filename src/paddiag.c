@@ -10,44 +10,89 @@
 //                                         changes the port polls found
 //                                         (sdk/tinyusb hub.c); the task's
 //                                         longest run
-//    2  A1 057E:2009 1IF L41              the two newest devices: address,
+//    2  A1 057E:2009 1IF L41              the newest device: address,
 //    3  0:030000 81I01O                   VID:PID, interfaces, the length of
 //    4                                    its configuration; then each
-//    5  A2 ...                            interface: number, class subclass
-//    6                                    protocol, its endpoints (address,
-//    7                                    I interrupt B bulk S isochronous)
-//    8  P1 SWITCH 1.0 READY T1 R0         pad 1: driver, address.interface;
+//                                         interface: number, class subclass
+//                                         protocol, its endpoints (address,
+//                                         I interrupt B bulk S isochronous)
+//    5  HUB A9 P2 0103 0000 #12 R0        its hub port as the last poll read
+//                                         it: status, change bits, polls,
+//                                         the times hub.c took the port as
+//                                         replugged by its status alone
+//    6  P1 SWITCH 1.0 READY T1 R0         pad 1: driver, address.interface;
 //                                         a Switch pad's step, tries at it,
-//                                         times it started over
+//                                         times it started over (a HID pad:
+//                                         VID:PID, its report descriptor's
+//                                         length and CRC, K: the one kept
+//                                         for it; an Xbox pad: its kind,
+//                                         VID:PID, the light it was given)
 //    9  RPT 125/S GAP  9MS AGE  2MS       reports a second; the longest
 //                                         gap between two in that second;
 //                                         the newest one's age now
 //   10  30:1234 21:5 81:3 ?:0             reports by kind (a HID pad: OK
-//                                         read as its state, ? not)
+//                                         read as its state, ? not; an Xbox
+//                                         pad: OK its state, PR presence,
+//                                         GIP others it knows, ? unknown)
 //   11  ST 11111111 0.43S E0 F0 B0        the Switch start: tries at each
 //                                         of its 8 steps (X: given up, .:
 //                                         not reached), how long it took;
 //                                         E empty reports, F receives
-//                                         refused, B sends refused
+//                                         refused, B sends refused (a HID
+//                                         or Xbox pad: X receives failed, S
+//                                         of them stalled; an Xbox pad's
+//                                         start step, packets sent, and R
+//                                         the times it started over)
 //   12  40:30A1810000...                  the last report: its length, then
 //                                         its first 14 bytes, all in hex
 //   13  BTN A B UP ...                    what was read from it (no button:
 //                                         the sticks)
-//   14-19  P2 ...                         pad 2, the same
+//   12-18  the USB transfers of pad 1's device (the newest device's
+//          when there is no pad 1): where its reports stop
+//   12  A1 FS MODE SLOT  1:SLOT 2:EPX     speed (LS FS HS); how interrupt
+//                                         endpoints are polled: by the
+//                                         controller's interrupt endpoint
+//                                         slots, or on EPX as bulk ones are
+//                                         (keypad 1 or 2 picks, and replugs
+//                                         the pads so it takes effect)
+//   13  IN 81 M32 I4 SLOT2 ON A1E1 IV3    its first interrupt IN endpoint:
+//                                         address, max packet, bInterval,
+//                                         the slot it got (or EPX), the
+//                                         slot's enable, programmed address,
+//                                         endpoint and interval (P: preamble)
+//   14  BUF 0420 AV D0 L32 BS 0           the slot's buffer control: AV
+//                                         armed, FU full, D0/D1, its length;
+//                                         BS buffer statuses the slot raised
+//   15  ARM 12 NO 0 CB 0 LAST NONE        receives armed, refused; the
+//                                         driver's callbacks; the last result
+//   16  OK 0 0B STALL 0 FAIL 0 ?0         completions by result, with the
+//                                         bytes the OK ones brought
+//   17  NAK 83/S TMO 0/S SEQ 0 ERR 0      milliseconds a second with a NAK
+//                                         on the bus, RX timeouts a second,
+//                                         DATA0/1 errors, CRC or bit errors
+//   18  OUT 02 SLOT3 ARM 1 OK 1 F0        its first interrupt OUT endpoint
+//   19  P2 HID 2.0 054C:0CE6 125/S        pad 2, in one line
 //   20-23  123.4 PAD1 1.0 D203 SWITCH     the log's last four lines, each
 //                                         with its time
 //
 // Devices: tuh_mount_cb() (any device, whatever its class) asks for its
 // configuration descriptor and lists the interfaces. All USB work runs in
-// cvpad's timer (cvpad.h); the loop here only draws.
+// cvpad's timer (cvpad.h); the loop here only draws. The transfers are
+// counted where usbh meets the host driver (the linker wraps hcd_edpt_open,
+// hcd_edpt_xfer and hcd_event_handler: CMakeLists.txt), each interrupt seen
+// by CFG_TUH_RP2_IRQ_HOOK (tusb_config.h), and the NAKs by reading the
+// controller's SIE_STATUS every millisecond.
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "pico/stdlib.h"
 #include "hardware/sync.h"
+#include "hardware/structs/usb.h"
+#include "hardware/structs/usb_dpram.h"
 #include "tusb.h"
 #include "host/hcd.h"
+#include "host/hub.h"
 
 #include "cvkernel.h"
 #include "cvpad.h"
@@ -56,6 +101,7 @@
 #include "../../midihello/mailbox.h"
 #include "rom_image.h"
 #include "swpro.h"
+#include "xinput.h"
 
 #define UI_US   50000                   // the screen is brought up to date this often
 #define ROWS    24
@@ -127,6 +173,10 @@ static udev_t devs[2];                   // [0] the newest
 static uint8_t want_daddr;              // a configuration to ask for (the control pipe was busy)
 static uint8_t cfg_buf[512] __attribute__((aligned(4)));
 static volatile uint32_t n_attach, n_remove, n_hub_ep, n_hub_change;
+static volatile uint32_t n_replug;      // ports hub.c took as replugged by their status alone
+static volatile uint32_t replug_want;   // devices (bit = address) to replug, so a new mode takes effect
+static void sie_sample(void);
+static void replug_task(void);
 
 static udev_t *dev_of(uint8_t daddr) {
     for (int i = 0; i < 2; i++)
@@ -174,7 +224,9 @@ static void ask_cfg(uint8_t daddr) {
 
 // (in cvpad's timer, after TinyUSB's work)
 static void tick(void) {
+    sie_sample();
     if (want_daddr) ask_cfg(want_daddr);
+    else if (replug_want) replug_task();
 }
 
 void tuh_mount_cb(uint8_t daddr) {
@@ -215,7 +267,27 @@ void tuh_hub_diag_cb(uint8_t daddr, uint8_t what, uint32_t value) {
         break;
     case 3: logf_("HUB A%u ENDPOINT NOT ARMED %lu", daddr, (unsigned long)value); break;
     case 4: logf_("HUB A%u CHANGE DROPPED", daddr); break;
+    case 5:                             // a port taken as replugged (or unplugged) by its status alone
+        n_replug = n_replug + 1;
+        logf_("%s A%lu HUB A%u P%lu %04lX", value & 1 ? "REPLUG" : "UNPLUG", (unsigned long)(value >> 16 & 0xFF),
+              daddr, (unsigned long)(value >> 24), (unsigned long)(value & 0xFFFF));
+        break;
     }
+}
+
+// each port status the hubs' polls read (sdk/tinyusb hub.c), for the pad's port's row
+typedef struct {
+    uint16_t status, change;
+    uint32_t polls;
+} hport_t;
+static hport_t hports[CFG_TUH_HUB][16];
+
+void tuh_hub_poll_cb(uint8_t daddr, uint8_t port, uint16_t status, uint16_t change) {
+    const unsigned h = (unsigned)(daddr - 1 - CFG_TUH_DEVICE_MAX);
+    if (h >= CFG_TUH_HUB || port >= 16) return;
+    hports[h][port].status = status;
+    hports[h][port].change = change;
+    hports[h][port].polls++;
 }
 
 void tuh_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
@@ -223,6 +295,177 @@ void tuh_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
     (void)in_isr;
     if (eventid == HCD_EVENT_DEVICE_ATTACH) n_attach = n_attach + 1;
     if (eventid == HCD_EVENT_DEVICE_REMOVE) n_remove = n_remove + 1;
+}
+
+// ---- the transfers ----------------------------------------------------------------
+// Every interrupt endpoint of a device (not a hub), as usbh opens it: where it
+// was put, and what came of the transfers on it. The linker sends usbh's calls
+// to the host driver through these (CMakeLists.txt: --wrap).
+typedef struct {
+    uint8_t daddr, ep;                  // 0: free
+    uint8_t interval;
+    uint16_t mps;
+    bool epx;                           // opened as bulk, on EPX (MODE EPX)
+    volatile uint32_t arms, refused, ok, stall, failed, other, bytes;
+    volatile uint8_t last;              // the last result, XFER_RESULT_*; 0xFF none yet
+    volatile uint16_t last_len;
+} tep_t;
+static tep_t teps[16];
+static volatile bool epx_mode;          // a device's interrupt endpoints go on EPX, as bulk ones
+
+static tep_t *tep_of(uint8_t daddr, uint8_t ep) {
+    for (unsigned i = 0; i < count_of(teps); i++)
+        if (teps[i].daddr == daddr && teps[i].ep == ep) return &teps[i];
+    return NULL;
+}
+
+bool __real_hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *d);
+bool __wrap_hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *d) {
+    if (daddr == 0 || daddr > CFG_TUH_DEVICE_MAX) return __real_hcd_edpt_open(rhport, daddr, d);
+    if (tu_edpt_number(d->bEndpointAddress) == 0) {     // a device's control pipe: a new device at daddr
+        for (unsigned i = 0; i < count_of(teps); i++)
+            if (teps[i].daddr == daddr) teps[i].daddr = 0;
+        return __real_hcd_edpt_open(rhport, daddr, d);
+    }
+    if (d->bmAttributes.xfer != TUSB_XFER_INTERRUPT) return __real_hcd_edpt_open(rhport, daddr, d);
+    tep_t *e = tep_of(daddr, d->bEndpointAddress);
+    for (unsigned i = 0; !e && i < count_of(teps); i++)
+        if (!teps[i].daddr) e = &teps[i];
+    if (e) {
+        memset(e, 0, sizeof *e);
+        e->daddr = daddr;
+        e->ep = d->bEndpointAddress;
+        e->interval = d->bInterval;
+        e->mps = tu_edpt_packet_size(d);
+        e->last = 0xFF;
+        e->epx = epx_mode;
+    }
+    if (!epx_mode) return __real_hcd_edpt_open(rhport, daddr, d);
+    // on EPX: the host driver puts every endpoint but an interrupt one there. On the wire a bulk IN and an
+    // interrupt IN are the same; EPX tries again at each NAK, as for a bulk endpoint.
+    tusb_desc_endpoint_t bulk = *d;
+    bulk.bmAttributes.xfer = TUSB_XFER_BULK;
+    return __real_hcd_edpt_open(rhport, daddr, &bulk);
+}
+
+bool __real_hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep, uint8_t *buf, uint16_t len);
+bool __wrap_hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep, uint8_t *buf, uint16_t len) {
+    const bool r = __real_hcd_edpt_xfer(rhport, daddr, ep, buf, len);
+    tep_t *e = daddr ? tep_of(daddr, ep) : NULL;
+    if (e) {
+        if (r) e->arms = e->arms + 1;
+        else e->refused = e->refused + 1;
+    }
+    return r;
+}
+
+void __real_hcd_event_handler(hcd_event_t const *ev, bool in_isr);
+void __wrap_hcd_event_handler(hcd_event_t const *ev, bool in_isr) {
+    if (ev->event_id == HCD_EVENT_XFER_COMPLETE && ev->dev_addr) {
+        tep_t *e = tep_of(ev->dev_addr, ev->xfer_complete.ep_addr);
+        if (e) {
+            const uint8_t r = ev->xfer_complete.result;
+            if (r == XFER_RESULT_SUCCESS) {
+                e->ok = e->ok + 1;
+                e->bytes = e->bytes + ev->xfer_complete.len;
+            } else if (r == XFER_RESULT_STALLED) {
+                e->stall = e->stall + 1;
+            } else if (r == XFER_RESULT_FAILED) {
+                e->failed = e->failed + 1;
+            } else {
+                e->other = e->other + 1;
+            }
+            e->last = r;
+            e->last_len = (uint16_t)ev->xfer_complete.len;
+        }
+    }
+    __real_hcd_event_handler(ev, in_isr);
+}
+
+// each USB interrupt, before the host driver handles it (CFG_TUH_RP2_IRQ_HOOK, tusb_config.h): the errors it
+// clears, and the buffer statuses by slot (bit 2n: slot n's IN, 2n + 1 its OUT; bit 0 EPX)
+static volatile uint32_t n_tmo, n_seq, bs_slot[16];
+void paddiag_usb_irq(uint32_t ints) {
+    if (ints & USB_INTS_ERROR_RX_TIMEOUT_BITS) n_tmo = n_tmo + 1;
+    if (ints & USB_INTS_ERROR_DATA_SEQ_BITS) n_seq = n_seq + 1;
+    if (ints & USB_INTS_BUFF_STATUS_BITS) {
+        const uint32_t b = usb_hw->buf_status;
+        for (unsigned k = 0; k < 32; k++)
+            if (b >> k & 1) bs_slot[k >> 1] = bs_slot[k >> 1] + 1;
+    }
+}
+
+// each millisecond (the tick): the sticky SIE_STATUS bits the host driver doesn't use, read and cleared: a NAK
+// (from any endpoint: a hub's status endpoint NAKs too), and CRC, bit-stuff or overflow errors
+static volatile uint32_t nak_ms, err_ms;
+static void sie_sample(void) {
+    const uint32_t m = USB_SIE_STATUS_NAK_REC_BITS | USB_SIE_STATUS_CRC_ERROR_BITS | USB_SIE_STATUS_BIT_STUFF_ERROR_BITS |
+                       USB_SIE_STATUS_RX_OVERFLOW_BITS;
+    const uint32_t st = usb_hw->sie_status & m;
+    if (!st) return;
+    if (st & USB_SIE_STATUS_NAK_REC_BITS) nak_ms = nak_ms + 1;
+    if (st & ~USB_SIE_STATUS_NAK_REC_BITS) err_ms = err_ms + 1;
+    hw_clear_bits(&usb_hw->sie_status, st);     // (as the host driver clears its own)
+}
+
+static void replugged(tuh_xfer_t *x) {
+    if (x->result != XFER_RESULT_SUCCESS) logf_("HUB A%u P%u: NOT DISABLED", x->daddr, (unsigned)x->setup->wIndex);
+}
+
+// a device behind a hub is replugged by disabling its port: hub.c's poll finds the port connected but disabled,
+// takes it as an unplug and a plug, and enumerates the device again (with the endpoints in the new mode)
+static void replug_task(void) {
+    for (uint8_t a = 1; a <= CFG_TUH_DEVICE_MAX; a++) {
+        if (!(replug_want >> a & 1)) continue;
+        tuh_bus_info_t b;
+        if (!tuh_mounted(a) || !tuh_bus_info_get(a, &b) || !b.hub_addr) {
+            if (tuh_mounted(a)) logf_("A%u NOT ON A HUB: REPLUG IT", a);
+            replug_want &= ~(1u << a);
+            continue;
+        }
+        if (hub_port_clear_feature(b.hub_addr, b.hub_port, HUB_FEATURE_PORT_ENABLE, replugged, 0))
+            replug_want &= ~(1u << a);
+        return;                         // one a tick
+    }
+}
+
+static void set_mode(bool epx) {
+    epx_mode = epx;
+    uint32_t want = 0;
+    for (uint8_t a = 1; a <= CFG_TUH_DEVICE_MAX; a++)
+        if (tuh_mounted(a)) want |= 1u << a;
+    replug_want = want;
+    logf_("MODE %s: REPLUGGING", epx ? "EPX" : "SLOT");
+}
+
+// the interrupt endpoint slot the controller polls for this endpoint (1-15), 0 if none
+static unsigned slot_of(uint8_t daddr, uint8_t ep) {
+    for (unsigned i = 0; i < USB_HOST_INTERRUPT_ENDPOINTS; i++) {
+        const uint32_t a = usb_hw->int_ep_addr_ctrl[i];
+        if ((a & USB_ADDR_ENDP1_ADDRESS_BITS) == daddr &&
+            (a & USB_ADDR_ENDP1_ENDPOINT_BITS) >> USB_ADDR_ENDP1_ENDPOINT_LSB == tu_edpt_number(ep) &&
+            !!(a & USB_ADDR_ENDP1_INTEP_DIR_BITS) == (tu_edpt_dir(ep) == TUSB_DIR_OUT))
+            return i + 1;
+    }
+    return 0;
+}
+
+// the first interrupt endpoint of a device in a direction
+static const tep_t *first_ep(uint8_t daddr, bool in) {
+    for (unsigned i = 0; i < count_of(teps); i++)
+        if (teps[i].daddr == daddr && (tu_edpt_dir(teps[i].ep) == TUSB_DIR_IN) == in) return &teps[i];
+    return NULL;
+}
+
+static const char *result_name(uint8_t r) {
+    switch (r) {
+    case XFER_RESULT_SUCCESS: return "OK";
+    case XFER_RESULT_FAILED: return "FAIL";
+    case XFER_RESULT_STALLED: return "STALL";
+    case XFER_RESULT_TIMEOUT: return "TMO";
+    case 0xFF: return "NONE";
+    default: return "?";
+    }
 }
 
 // ---- the screen -------------------------------------------------------------------
@@ -241,6 +484,84 @@ static void rowf(int r, uint8_t col, const char *fmt, ...) {
 }
 
 static uint32_t rate[CVPAD_MAX], rate_last[CVPAD_MAX], gap_shown[CVPAD_MAX], rate_at;
+static uint32_t nak_rate, nak_last, tmo_rate, tmo_last;
+
+static const char *const xi_name[] = {"?", "X360", "X360W", "XONE", "XBOX"};
+
+// pad 2, in one line
+static void pad_line(int n, int r) {
+    cvpad_info_t i;
+    if (!cvpad_info(n, &i)) {
+        rowf(r, C_GRAY, "P%d -", n + 1);
+        return;
+    }
+    const char *kind = i.driver == CVPAD_SWITCH ? "SWITCH" : i.driver == CVPAD_XINPUT ? xi_name[i.xtype < 5 ? i.xtype : 0]
+                                                                                       : "HID";
+    rowf(r, i.states ? C_LGREEN : C_LYELLOW, "P%d %s %u.%u %04X:%04X %lu/S", n + 1, kind, i.daddr, i.idx, i.vid, i.pid,
+         (unsigned long)rate[n]);
+}
+
+// the transfers of a device's interrupt endpoints (rows 12-18)
+static void usb_rows(uint8_t daddr, uint32_t cb) {
+    if (!daddr) {
+        rowf(12, C_WHITE, "MODE %s  1:SLOT 2:EPX", epx_mode ? "EPX" : "SLOT");
+        for (int r = 13; r <= 18; r++) rowf(r, C_GRAY, "%s", "");
+        rowf(17, C_WHITE, "NAK %lu/S TMO %lu/S SEQ %lu ERR %lu", (unsigned long)nak_rate, (unsigned long)tmo_rate,
+             (unsigned long)n_seq, (unsigned long)err_ms);
+        return;
+    }
+    tuh_bus_info_t b;
+    tuh_bus_info_get(daddr, &b);
+    static const char *const speed[] = {"FS", "LS", "HS"};
+    rowf(12, epx_mode ? C_LYELLOW : C_WHITE, "A%u %s MODE %s  1:SLOT 2:EPX", daddr, b.speed < 3 ? speed[b.speed] : "?",
+         epx_mode ? "EPX" : "SLOT");
+    const tep_t *in = first_ep(daddr, true);
+    if (!in) {
+        rowf(13, C_GRAY, "%s", "NO INTERRUPT IN ENDPOINT");
+        rowf(14, C_GRAY, "%s", "");
+    } else {
+        const unsigned sl = in->epx ? 0 : slot_of(daddr, in->ep);
+        if (in->epx) {
+            rowf(13, C_LYELLOW, "IN %02X M%u I%u EPX (AS BULK)", in->ep, in->mps, in->interval);
+            const uint32_t bc = usbh_dpram->epx_buf_ctrl;
+            rowf(14, C_WHITE, "EPX BUF %04lX BS %lu", (unsigned long)(bc & 0xFFFF), (unsigned long)bs_slot[0]);
+        } else if (!sl) {
+            rowf(13, C_LRED, "IN %02X M%u I%u NO SLOT", in->ep, in->mps, in->interval);
+            rowf(14, C_GRAY, "%s", "");
+        } else {
+            const uint32_t a = usb_hw->int_ep_addr_ctrl[sl - 1];
+            const uint32_t c = usbh_dpram->int_ep_ctrl[sl - 1].ctrl;
+            const uint32_t bc = usbh_dpram->int_ep_buffer_ctrl[sl - 1].ctrl;
+            rowf(13, C_WHITE, "IN %02X M%u I%u SLOT%u %s A%luE%lu%s IV%lu", in->ep, in->mps, in->interval, sl,
+                 usb_hw->int_ep_ctrl >> sl & 1 ? "ON" : "OFF", (unsigned long)(a & USB_ADDR_ENDP1_ADDRESS_BITS),
+                 (unsigned long)((a & USB_ADDR_ENDP1_ENDPOINT_BITS) >> USB_ADDR_ENDP1_ENDPOINT_LSB),
+                 a & USB_ADDR_ENDP1_INTEP_PREAMBLE_BITS ? "P" : "",
+                 (unsigned long)(c >> EP_CTRL_HOST_INTERRUPT_INTERVAL_LSB & 0x3FF));
+            rowf(14, C_WHITE, "BUF %04lX %s%s%s L%lu BS %lu", (unsigned long)(bc & 0xFFFF),
+                 bc & USB_BUF_CTRL_AVAIL ? "AV " : "", bc & USB_BUF_CTRL_FULL ? "FU " : "",
+                 bc & USB_BUF_CTRL_DATA1_PID ? "D1" : "D0", (unsigned long)(bc & USB_BUF_CTRL_LEN_MASK),
+                 (unsigned long)bs_slot[sl]);
+        }
+        rowf(15, in->ok ? C_LGREEN : C_WHITE, "ARM %lu NO %lu CB %lu LAST %s %u", (unsigned long)in->arms,
+             (unsigned long)in->refused, (unsigned long)cb, result_name(in->last), in->last_len);
+        rowf(16, C_WHITE, "OK %lu %luB STALL %lu FAIL %lu ?%lu", (unsigned long)in->ok, (unsigned long)in->bytes,
+             (unsigned long)in->stall, (unsigned long)in->failed, (unsigned long)in->other);
+    }
+    rowf(17, C_WHITE, "NAK %lu/S TMO %lu/S SEQ %lu ERR %lu", (unsigned long)nak_rate, (unsigned long)tmo_rate,
+         (unsigned long)n_seq, (unsigned long)err_ms);
+    const tep_t *out = first_ep(daddr, false);
+    if (!out) {
+        rowf(18, C_GRAY, "%s", "NO INTERRUPT OUT ENDPOINT");
+    } else {
+        const unsigned sl = out->epx ? 0 : slot_of(daddr, out->ep);
+        char where[8];
+        if (out->epx) snprintf(where, sizeof where, "EPX");
+        else if (sl) snprintf(where, sizeof where, "SLOT%u", sl);
+        else snprintf(where, sizeof where, "NOSLOT");
+        rowf(18, C_WHITE, "OUT %02X %s ARM %lu OK %lu F%lu ?%lu", out->ep, where, (unsigned long)out->arms,
+             (unsigned long)out->ok, (unsigned long)(out->failed + out->stall), (unsigned long)out->other);
+    }
+}
 
 static void pad_rows(int n, int r0) {
     cvpad_info_t i;
@@ -249,14 +570,17 @@ static void pad_rows(int n, int r0) {
         for (int k = 1; k < 6; k++) rowf(r0 + k, C_GRAY, "%s", "");
         return;
     }
-    const bool sw = i.driver == CVPAD_SWITCH;
+    const bool sw = i.driver == CVPAD_SWITCH, xi = i.driver == CVPAD_XINPUT;
     if (sw) {
         const bool ready = i.step == SWPRO_RUN;
         rowf(r0, ready ? C_LGREEN : C_LYELLOW, "P%d SWITCH %u.%u %.11s T%u R%lu", n + 1, i.daddr, i.idx,
              ready && !i.calibrated ? "READY NOCAL" : swpro_step_name(i.step), i.tries, (unsigned long)i.restarts);
+    } else if (xi) {
+        rowf(r0, i.states ? C_LGREEN : C_LYELLOW, "P%d %s %u.%u %04X:%04X L%u", n + 1,
+             xi_name[i.xtype < 5 ? i.xtype : 0], i.daddr, i.idx, i.vid, i.pid, i.player);
     } else {
-        rowf(r0, i.live ? C_LGREEN : C_LYELLOW, "P%d HID %u.%u %04X:%04X D%u%s", n + 1, i.daddr, i.idx, i.vid, i.pid,
-             i.desc_len, i.live ? "" : " WAIT");
+        rowf(r0, i.states ? C_LGREEN : C_LYELLOW, "P%d HID %u.%u %04X:%04X D%u%s", n + 1, i.daddr, i.idx, i.vid, i.pid,
+             i.desc_len, i.builtin ? " K" : "");
     }
     const uint32_t age = (i.now_us - i.last_us) / 1000;
     rowf(r0 + 1, C_WHITE, "RPT %3lu/S GAP %3luMS AGE %3luMS", (unsigned long)rate[n],
@@ -276,9 +600,17 @@ static void pad_rows(int n, int r0) {
                      (unsigned long)(i.start_us / 10000 % 100));
         rowf(r0 + 3, C_WHITE, "ST %s %s E%lu F%lu B%lu", st, took, (unsigned long)i.empty,
              (unsigned long)i.rearm_failed, (unsigned long)MIN(i.send_busy, 99999u));
+    } else if (xi) {
+        rowf(r0 + 2, C_WHITE, "OK:%lu PR:%lu GIP:%lu ?:%lu", (unsigned long)i.by_id[0], (unsigned long)i.by_id[1],
+             (unsigned long)i.by_id[2], (unsigned long)i.by_id[3]);
+        static const char *const step[] = {"ASK", "POWER", "S INIT", "EXTRA", "PDP LED", "PDP AUTH", "RUN"};
+        rowf(r0 + 3, C_WHITE, "%s O%lu B%lu R%lu X%lu S%lu F%lu", i.step <= XI_STEP_RUN ? step[i.step] : "?",
+             (unsigned long)MIN(i.sent, 999u), (unsigned long)MIN(i.send_busy, 999u), (unsigned long)i.restarts,
+             (unsigned long)i.failed, (unsigned long)i.stalls, (unsigned long)i.rearm_failed);
     } else {
-        rowf(r0 + 2, C_WHITE, "OK:%lu ?:%lu", (unsigned long)i.by_id[0], (unsigned long)i.by_id[3]);
-        rowf(r0 + 3, C_WHITE, "E%lu F%lu", (unsigned long)i.empty, (unsigned long)i.rearm_failed);
+        rowf(r0 + 2, C_WHITE, "OK:%lu ?:%lu C%04X", (unsigned long)i.by_id[0], (unsigned long)i.by_id[3], i.desc_crc);
+        rowf(r0 + 3, C_WHITE, "E%lu F%lu X%lu S%lu", (unsigned long)i.empty, (unsigned long)i.rearm_failed,
+             (unsigned long)i.failed, (unsigned long)i.stalls);
     }
     char hex[33], *o = hex;
     o += sprintf(o, "%02X:", i.raw_len);
@@ -291,6 +623,7 @@ static void pad_rows(int n, int r0) {
     for (int k = 0; k < GP_BUTTONS; k++)
         if (i.pad.buttons >> k & 1) o += sprintf(o, " %s", name[k]);
     if (!i.live) rowf(r0 + 5, C_GRAY, "%s", "NO STATE READ YET");
+    else if (!i.states && !i.pad.buttons) rowf(r0 + 5, C_GRAY, "%s", "AT REST TILL IT SENDS ONE");
     else if (i.pad.buttons) rowf(r0 + 5, C_LYELLOW, "%s", b);
     else rowf(r0 + 5, C_GRAY, "STK %5d %5d %5d %5d", i.pad.lx, i.pad.ly, i.pad.rx, i.pad.ry);
 }
@@ -309,29 +642,46 @@ static void rows(uint32_t t) {
                 rate[n] = rate_last[n] = gap_shown[n] = 0;
             }
         }
+        const uint32_t nk = nak_ms, tm = n_tmo;
+        nak_rate = nk - nak_last;
+        nak_last = nk;
+        tmo_rate = tm - tmo_last;
+        tmo_last = tm;
     }
     const uint32_t us = cvpad_task_max_us();
     rowf(0, C_LRED, "PAD TEST TINYUSB %-6s %6luS", PADDIAG_TUSB, (unsigned long)(t / 1000000));
     rowf(1, C_WHITE, "ATT %lu REM %lu EP %lu CH %lu %lu.%02luMS", (unsigned long)n_attach, (unsigned long)n_remove,
          (unsigned long)n_hub_ep, (unsigned long)n_hub_change, (unsigned long)(us / 1000), (unsigned long)(us / 10 % 100));
-    for (int k = 0; k < 2; k++) {
-        const uint32_t irq = save_and_disable_interrupts();
-        const udev_t d = devs[k];
-        restore_interrupts(irq);
-        const int r = 2 + 3 * k;
-        if (!d.daddr) {
-            rowf(r, C_GRAY, "%s", k ? "" : "NO DEVICE BUT HUBS");
-            rowf(r + 1, C_GRAY, "%s", "");
-            rowf(r + 2, C_GRAY, "%s", "");
-            continue;
-        }
-        if (d.have) rowf(r, C_LBLUE, "A%u %04X:%04X %uIF L%u", d.daddr, d.vid, d.pid, d.nif, d.total);
-        else rowf(r, C_LBLUE, "A%u %04X:%04X", d.daddr, d.vid, d.pid);
-        rowf(r + 1, C_LBLUE, "%s", d.ifs[0]);
-        rowf(r + 2, C_LBLUE, "%s", d.ifs[1]);
+    const uint32_t irq0 = save_and_disable_interrupts();
+    const udev_t d = devs[0];
+    restore_interrupts(irq0);
+    if (!d.daddr) {
+        rowf(2, C_GRAY, "%s", "NO DEVICE BUT HUBS");
+        rowf(3, C_GRAY, "%s", "");
+        rowf(4, C_GRAY, "%s", "");
+    } else {
+        if (d.have) rowf(2, C_LBLUE, "A%u %04X:%04X %uIF L%u", d.daddr, d.vid, d.pid, d.nif, d.total);
+        else rowf(2, C_LBLUE, "A%u %04X:%04X", d.daddr, d.vid, d.pid);
+        rowf(3, C_LBLUE, "%s", d.ifs[0]);
+        rowf(4, C_LBLUE, "%s", d.ifs[1]);
     }
-    pad_rows(0, 8);
-    pad_rows(1, 14);
+    // the device the transfer rows follow: pad 1's, or the newest
+    cvpad_info_t p1;
+    const bool have_p1 = cvpad_info(0, &p1);
+    const uint8_t ud = have_p1 ? p1.daddr : d.daddr;
+    tuh_bus_info_t b = {0};
+    if (ud) tuh_bus_info_get(ud, &b);
+    const unsigned h = (unsigned)(b.hub_addr - 1 - CFG_TUH_DEVICE_MAX);
+    if (ud && b.hub_addr && h < CFG_TUH_HUB && b.hub_port < 16) {
+        const hport_t hp = hports[h][b.hub_port];
+        rowf(5, C_LBLUE, "HUB A%u P%u %04X %04X #%lu R%lu", b.hub_addr, b.hub_port, hp.status, hp.change,
+             (unsigned long)hp.polls, (unsigned long)n_replug);
+    } else {
+        rowf(5, C_GRAY, "HUB - R%lu", (unsigned long)n_replug);
+    }
+    pad_rows(0, 6);
+    usb_rows(ud, have_p1 ? p1.reports + p1.failed : 0);
+    pad_line(1, 19);
     const uint32_t irq = save_and_disable_interrupts();
     const uint32_t n = log_n;
     for (int k = 0; k < LOGN; k++) {
@@ -353,6 +703,22 @@ static void draw(canvas_t *c, bool all, void *ctx) {
     }
 }
 
+// the keypad (the kernel's KEY reports: its 4 lines, low = pressed), taken once two agree: 1 polls the pads'
+// interrupt endpoints by the controller's slots, 2 on EPX; either replugs the pads so it takes effect
+static void key_report(uint8_t bits) {
+    static uint8_t raw = 0xFF, held = 0xFF;
+    static const int8_t key[16] = {-1, 8, 4, 5, -1, 7, 11, 2, -1, 10, 0, 9, 3, 1, 6, -1};   // (cvinput.h's)
+    const uint8_t v = bits & 0x0F;
+    if (v != raw) {
+        raw = v;
+        return;
+    }
+    if (v == held) return;
+    held = v;
+    if (key[v] == 1) set_mode(false);
+    else if (key[v] == 2) set_mode(true);
+}
+
 // one pass of the loop: the console (power, RESET, the kernel's reports), the screen
 static void pass(bool usb) {
     static uint32_t t_ui;
@@ -363,6 +729,7 @@ static void pass(bool usb) {
     uint8_t bits;
     while (cvk_report(t, &k, &bits))
         if (k == REPORT_KIND_ACK || k == REPORT_KIND_HELLO) cvs_report(&scr, k == REPORT_KIND_HELLO, bits & 31, t);
+        else if (k == REPORT_KIND_KEY && usb) key_report(bits);
     if (t - t_ui >= UI_US) {
         t_ui = t;
         rows(t);

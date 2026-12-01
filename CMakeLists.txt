@@ -62,7 +62,9 @@ target_compile_definitions(paddiag PRIVATE PICO_PANIC_FUNCTION=paddiag_panic)
 # repository. From this directory, two levels below the SDK's firmware/revc,
 # both find the SDK's copies.
 target_include_directories(paddiag PRIVATE ${PARROTCART_SDK}/sdk/cvpad_tusb)
+# the transfers counted where usbh meets the host driver (paddiag.c: __wrap_*)
+target_link_options(paddiag PRIVATE "LINKER:--wrap=hcd_edpt_open,--wrap=hcd_edpt_xfer,--wrap=hcd_event_handler")
 pico_enable_stdio_usb(paddiag 0)
 pico_enable_stdio_uart(paddiag 0)
-cvcart_plugin(paddiag ID ${PADDIAG_ID} NAME ${PADDIAG_NAME} VERSION 0.1.8 BY "Parrot Cart"
+cvcart_plugin(paddiag ID ${PADDIAG_ID} NAME ${PADDIAG_NAME} VERSION 0.1.9 BY "Parrot Cart"
               USES usb-host ICON src/paddiag_icon.txt FILE ${PADDIAG_FILE} README CART-README.md)

@@ -1,1 +1,1 @@
-Fixes the stray lines and screen glitches on consoles without the Super Game Module.
+Shows where a pad's reports stop: the USB transfers that bring pad 1's reports, and keys 1 and 2 on the keypad to compare two ways of asking for them. Reads Xbox pads. Finds a pad again when it reconnects between two reads of its hub port, as a Logitech F310 does when its X/D switch moves.

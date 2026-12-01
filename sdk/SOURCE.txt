@@ -1,13 +1,82 @@
-commit 437421e9f04afbd488006acb9b3a2a114fc1ae8c
-date   2026-11-21T17:43:25-08:00
-about  sdk/tinyusb hub: read each port every 100 ms, as a GL3523 never reports a change; Pad Test 0.1.5
-copied 2026-11-23 by tools/update-sdk.sh
+kit    3855018d6e81796fc7e528064ce86d84d9464837
+       the starter kit's sdk/ (https://github.com/plasticbugs/parrot-plugin-template),
+       its branch xinput, not yet on its main
+date   2026-12-01T10:34:36-08:00
+about  SDK: a pad replugged between two hub port reads is found again
+copied 2026-12-01 from the kit's sdk/: the paths tools/update-sdk.sh copies
 
-also: back to the menu from the controllers (both fire buttons and * or
-a USB pad's Select and Start held for 2 s), in cvhome.h, cvkernel.c/.h,
-cvframes.c/.h and cvpad.c/.h, added by tools/add-home.py from the plugin
-template (https://github.com/plasticbugs/parrot-plugin-template)
+The kit's main has the controllers' way back to the menu, core 1 first on
+the bus and the quiet screen kernel. Its branch xinput adds the Xbox pads
+(xinput.c), HID pads read at rest, the hub replug fix and the USB
+interrupt hook. Where the kit's own files come from (its sdk/SOURCE.txt):
 
-also: core 1 (the bus loop) goes first on the chip's bus, so core 0 and
-DMA can't make a byte late: cvframes.c and cvkernel.c set it before
-they start core 1, as the plugin template's 5749d28 does
+    commit 4070e7f2320edb5cbb7f6beb69817972331e0001
+    date   2026-11-21T20:07:03-08:00
+    about  Text Editor 0.1.2, Vectrex 0.1.6: USES standalone (they start with no file)
+    copied 2026-11-22T04:24:44Z by tools/update-sdk.sh
+    
+    4070e7f is the cart's main (a179a17) with the USB hub fix (4e89896,
+    def9782) and the standalone flag (cd457d0). Main has the two-sample bus
+    loop (cvfserve.S, cvframes_serve2: 6fd58e0, from esbglitch 537952a).
+    
+    also, from elsewhere:
+      firmware/revc/sdk/cvscale.c, cvscale.h, test/cvscale_test.c
+          the 3/4 scaler, from the Pac-Man branch at 88872e0 (4a17e6e and
+          88872e0; Donkey Kong d180697 has the same files), not yet on main
+      firmware/revc/sdk/README.md
+          4070e7f's, with the cvscale.c/.h row added
+      firmware/revc/sdk/cvedit.c
+          the kit's own: 4070e7f's with GCC's Linux truncation warnings fixed
+          (kit commits 43d0bf4, 1d38641)
+      firmware/revc/sdk/cvlaunch.h
+          CVL_BACK_GROUP, from the cart's menu-groups branch (f8f9f27), not yet
+          on main (kit commit e2b692e)
+      firmware/revc/midihello/font8.h
+          the kit's own: 4070e7f's with '_' drawn (it was a second '?'), for
+          MAME's ROM names
+      firmware/revc/sdk/cvhome.h, and in cvkernel.c/.h, cvframes.c/.h,
+      cvpad.c/.h and README.md
+          back to the menu from the
+          controllers (both fire buttons and * or a pad's Select and Start held
+          for 2 s), cvk_home()/cvf_home(), cvpad_held(). tools/add-home.py adds
+          the same to an older SDK copy, such as a plugin's own sdk/
+          (the cart's main has it too, as 4036909)
+      firmware/revc/sdk/cvsd.h
+          the kit's own: 4070e7f's with cvsd_card_in()'s comment matching
+          cvsd.c (it sets up the pins itself, so it works before cvsd_init())
+      gbcv/kernel/gbkernel.asm, firmware/revc/sdk/cvfserve.S, cvframes.c/.h,
+      test/cvframes_sim.py, and the kit's tools/mame/replay.lua,
+      controllers.lua and heal.lua
+          the quiet layout: each frame's list at $9000, in the kernel's own
+          8K, its bank picked by A12 (LOOKUP's sbfx #11), CVF_LIST_MAX 4K.
+          Made by tools/apply_quiet.py, which makes the same change in the
+          cart's repository (its branch quiet), not yet on its main
+      firmware/revc/midihello/midihello.asm, mailbox.h, pad.h,
+      firmware/revc/sdk/cvkernel.c/.h, cvscreen.c/.h, test/cvkernel_sim.py,
+      and the kit's tools/mame/replay.lua and test/leave/leave.lua
+          the quiet screen kernel: everything it reads in its own 8K, the
+          mailbox at $8F00, the reports at $8F80, each list at $9000-$9FFF,
+          CVS_LIST_MAX 4K. Made by tools/apply_quiet.py, which makes the same
+          change in the cart's repository (its branch quiet-screen)
+      firmware/revc/sdk/cvkernel.c/.h, cvframes.c/.h and README.md
+          the kit's own: cvk_on_exit() for the screen kernel, and both exit
+          functions bounded by the watchdog (CVK_EXIT_MS, CVF_EXIT_MS), with
+          the task functions doing nothing while one runs. Not in the cart's
+          repository yet: put it there before the next tools/update-sdk.sh
+      firmware/revc/sdk/cvclock.c, cvclock.h, CLOCK.md, test/clock.sh,
+      test/busloop/, test/cvkernel_sim.py, and in cvfserve.S, cvframes.c,
+      cvkernel.c, cvpsram.c, cvxip.c/.h, cvplugin.cmake, README.md,
+      test/cvframes_sim.py and sdplayer/test/cvserve_sim.py
+          CLOCK 200 (cvcart_plugin): the clock set before main() and the bus
+          loops timed for it, from the cart's clock200 branch (78e802f), not
+          yet on main
+      firmware/revc/sdk/xinput.c, xinput.h, cvpad_xi.h, and in cvpad.c/.h,
+      hidpad.c/.h, cvusb.c/.h, cvusb_pvt.h, cvusb_midih.c, cvplugin.cmake
+      and README.md
+          Xbox pads (360 wired and wireless, One and Series, the original
+          Xbox's) through a TinyUSB class driver, ported from OGX-Mini (MIT);
+          HID pads read at rest from the start (Logitech's F310 in D mode
+          sends nothing till something moves), the F310's descriptor kept in
+          case its own doesn't come, failed and stalled receives retried, and
+          a DualShock 4's right stick read from Z and Rz. From the cart's
+          xinput branch, not yet on main
