@@ -1,14 +1,16 @@
-kit    3855018d6e81796fc7e528064ce86d84d9464837
+kit    54d71b214974b4f737b407f541438af5337bce50
        the starter kit's sdk/ (https://github.com/plasticbugs/parrot-plugin-template),
        its branch xinput, not yet on its main
-date   2026-12-01T10:34:36-08:00
-about  SDK: a pad replugged between two hub port reads is found again
+date   2026-12-01T11:28:03-08:00
+about  sdk: TinyUSB polls interrupt endpoints on EPX
 copied 2026-12-01 from the kit's sdk/: the paths tools/update-sdk.sh copies
 
 The kit's main has the controllers' way back to the menu, core 1 first on
 the bus and the quiet screen kernel. Its branch xinput adds the Xbox pads
-(xinput.c), HID pads read at rest, the hub replug fix and the USB
-interrupt hook. Where the kit's own files come from (its sdk/SOURCE.txt):
+(xinput.c), HID pads read at rest, the hub replug fix, the USB
+interrupt hook, and TinyUSB's RP2 host driver from a later upstream
+master (interrupt endpoints polled on EPX; sdk/tinyusb/VENDORED.md).
+Where the kit's own files come from (its sdk/SOURCE.txt):
 
     commit 4070e7f2320edb5cbb7f6beb69817972331e0001
     date   2026-11-21T20:07:03-08:00

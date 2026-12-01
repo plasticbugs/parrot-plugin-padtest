@@ -16,16 +16,16 @@ Plug a pad in and press its buttons. Keys 1 and 2 on the ColecoVision keypad cho
 
 ## What the screen shows
 
-- The top line counts the seconds since the test started.
+- The top line shows how long the cart spends on USB interrupts: microseconds in each millisecond on average, and the longest one (M). It also counts the seconds since the test started.
 - The next line counts plugs and unplugs.
 - Below that is the newest USB device and its ID. Under it are its interfaces: number, then class, subclass and protocol in hex, then its endpoints. These show even when nothing reads the device.
-- HUB is the hub port of pad 1, as the cart last read it.
+- HUB is the hub port of pad 1, as the cart last read it. L counts the ports the cart gave up on, because the hub turned them off three times in 10 seconds with no report in between. Unplug the pad, or press 1 or 2, to try again.
 - P1 is pad 1. It says SWITCH, HID, X360 (an Xbox 360 pad, or a Logitech pad in X mode), X360W (a pad on the Xbox 360 wireless receiver), XONE (Xbox One or Series) or XBOX (the original Xbox). It turns green once a report from the pad has been read. A Switch pad says READY once it's set up.
 - Some pads send nothing until you press something. Until then the pad reads as at rest.
 - RPT shows how many reports a second come from the pad.
 - Next is the pad's last report, in hex.
 - BTN shows the buttons you're pressing, or the sticks.
-- The next seven lines follow the USB transfers that bring pad 1's reports, to show where they stop. MODE is how the cart asks for them. SLOT is the usual way: the USB controller asks by itself. EPX asks the way the cart asks for everything else. Key 1 picks SLOT and key 2 picks EPX. Either key unplugs the pads and plugs them back in from the cart's side, so the new way takes effect.
+- The next seven lines follow the USB transfers that bring pad 1's reports, to show where they stop. MODE is how the cart asks for them. EPX is the usual way: the cart asks the pad as often as the pad says it wants. SLOT lets the USB controller ask by itself, the way the cart did before Pad Test 0.1.10. It's there to compare, and some pads stop working with it. Key 1 picks SLOT and key 2 picks EPX. Either key unplugs the pads and plugs them back in from the cart's side, so the new way takes effect.
 - P2 is pad 2, in one line.
 - The last four lines are a log of what happened, with times.
 
