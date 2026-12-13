@@ -32,8 +32,8 @@ include(${PARROTCART_SDK}/sdk/cvplugin.cmake)
 
 # The same source makes the same file, whenever it's built: the compiler's
 # __DATE__ and __TIME__ (the build date in the binary info) come from
-# SOURCE_DATE_EPOCH, fixed here at the build's day, 2026-11-28.
-set(BUILD_EPOCH 1795867200)
+# SOURCE_DATE_EPOCH, fixed here at the build's day, 2026-12-11.
+set(BUILD_EPOCH 1796990400)
 set(CMAKE_C_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 
@@ -66,5 +66,5 @@ target_include_directories(paddiag PRIVATE ${PARROTCART_SDK}/sdk/cvpad_tusb)
 target_link_options(paddiag PRIVATE "LINKER:--wrap=hcd_edpt_open,--wrap=hcd_edpt_xfer,--wrap=hcd_device_close,--wrap=hcd_event_handler")
 pico_enable_stdio_usb(paddiag 0)
 pico_enable_stdio_uart(paddiag 0)
-cvcart_plugin(paddiag ID ${PADDIAG_ID} NAME ${PADDIAG_NAME} VERSION 0.1.10 BY "Parrot Cart"
+cvcart_plugin(paddiag ID ${PADDIAG_ID} NAME ${PADDIAG_NAME} VERSION 0.1.14 BY "Parrot Cart"
               USES usb-host ICON src/paddiag_icon.txt FILE ${PADDIAG_FILE} README CART-README.md)

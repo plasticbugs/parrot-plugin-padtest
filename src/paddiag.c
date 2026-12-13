@@ -27,18 +27,30 @@
 //                                         disables in 10 s, no report)
 //    6  P1 SWITCH 1.0 READY T1 R0         pad 1: driver, address.interface;
 //                                         a Switch pad's step, tries at it,
-//                                         times it started over (a HID pad:
+//                                         times it started over (a Switch 2
+//                                         Pro, SW2: its start's step, T its
+//                                         starts since it last worked; a HID pad:
 //                                         VID:PID, its report descriptor's
 //                                         length and CRC, K: the one kept
 //                                         for it; an Xbox pad: its kind,
-//                                         VID:PID, the light it was given)
+//                                         VID:PID, the light it was given;
+//                                         a pad the firmware's pad table
+//                                         has: T: and its entry's name, its
+//                                         start's step, S1 S2 ... RUN, X
+//                                         given up on, NOCAL not calibrated)
 //    9  RPT 125/S GAP  9MS AGE  2MS       reports a second; the longest
 //                                         gap between two in that second;
 //                                         the newest one's age now
 //   10  30:1234 21:5 81:3 ?:0             reports by kind (a HID pad: OK
 //                                         read as its state, ? not; an Xbox
 //                                         pad: OK its state, PR presence,
-//                                         GIP others it knows, ? unknown)
+//                                         GIP others it knows, ? unknown; a
+//                                         Switch 2 Pro: 09 its state, RE its
+//                                         start's replies on the bulk
+//                                         endpoint, ? others; L its light;
+//                                         a table pad: T the table's
+//                                         revision, OK its state, RE the
+//                                         start's replies, ? others)
 //   11  ST 11111111 0.43S E0 F0 B0        the Switch start: tries at each
 //                                         of its 8 steps (X: given up, .:
 //                                         not reached), how long it took;
@@ -47,11 +59,21 @@
 //                                         or Xbox pad: X receives failed, S
 //                                         of them stalled; an Xbox pad's
 //                                         start step, packets sent, and R
-//                                         the times it started over)
+//                                         the times it started over; a
+//                                         Switch 2 Pro: the start's length,
+//                                         O commands sent, E bulk transfers
+//                                         failed, B sends refused, ? replies
+//                                         not the step's; NR replies that
+//                                         never came, and the last one's step;
+//                                         a table pad the same, by step number)
+//   19  P2 -  PAD TABLE 1                 pad 2 in one line; with none, the
+//                                         pad table the firmware handed over
+//                                         (its revision), or NO PAD TABLE
 //   12  40:30A1810000...                  the last report: its length, then
 //                                         its first 14 bytes, all in hex
 //   13  BTN A B UP ...                    what was read from it (no button:
-//                                         the sticks)
+//                                         the sticks; a Switch 2 Pro's C, GL
+//                                         and GR too, which games don't get)
 //   12-18  the USB transfers of pad 1's device (the newest device's
 //          when there is no pad 1): where its reports stop
 //   12  A1 FS MODE EPX  1:SLOT 2:EPX      speed (LS FS HS); how the pad's
@@ -112,12 +134,25 @@
 
 #include "cvkernel.h"
 #include "cvpad.h"
+#include "cvpadtab.h"
 #include "cvscreen.h"
 #include "handoff.h"
 #include "../../midihello/mailbox.h"
 #include "rom_image.h"
+#include "sw2pro.h"
 #include "swpro.h"
 #include "xinput.h"
+
+#if TUSB_VERSION_NUMBER < 2100
+// TinyUSB 0.18 (PADTEST18) has a device's hub, port and speed as
+// hcd_devtree_info_t, the same fields 0.21 calls tuh_bus_info_t
+typedef hcd_devtree_info_t tuh_bus_info_t;
+static bool tuh_bus_info_get(uint8_t daddr, tuh_bus_info_t *b) {
+    if (!tuh_mounted(daddr)) return false;
+    hcd_devtree_get_info(daddr, b);
+    return true;
+}
+#endif
 
 #define UI_US   50000                   // the screen is brought up to date this often
 #define ROWS    24
@@ -629,15 +664,47 @@ static uint32_t irq_n_last, irq_cyc_last, irq_us_s, irq_max_us;   // the USB int
 
 static const char *const xi_name[] = {"?", "X360", "X360W", "XONE", "XBOX"};
 
-// pad 2, in one line
+// a table pad's step: RUN, NOCAL (started, a stick it needs not calibrated), X (given up on), S1 S2 ...
+static const char *pt_state(const cvpad_info_t *i, char *b, int n) {
+    if (i->step == CVPT_STEP_RUN) return i->calibrated ? "RUN" : "NOCAL";
+    if (i->step == CVPT_STEP_GAVE_UP) return "X";
+    snprintf(b, (size_t)n, "S%u", i->step + 1);
+    return b;
+}
+
+// pad 2, in one line (with none: the firmware's pad table)
 static void pad_line(int n, int r) {
     cvpad_info_t i;
     if (!cvpad_info(n, &i)) {
-        rowf(r, C_GRAY, "P%d -", n + 1);
+        const uint8_t *t = cvpt_table();
+        if (t) rowf(r, C_GRAY, "P%d -  PAD TABLE %u", n + 1, cvpt_u16(t + 16));
+#if TUSB_VERSION_NUMBER >= 2100
+        else rowf(r, C_GRAY, "P%d -  NO PAD TABLE", n + 1);
+#else
+        else rowf(r, C_GRAY, "P%d -  NO PAD TABLE IN 0.18", n + 1);   // (cvpad reads none with TinyUSB 0.18)
+#endif
         return;
     }
-    const char *kind = i.driver == CVPAD_SWITCH ? "SWITCH" : i.driver == CVPAD_XINPUT ? xi_name[i.xtype < 5 ? i.xtype : 0]
-                                                                                       : "HID";
+    if (i.driver == CVPAD_TABLE) {      // T: and the entry's name: the firmware's table took it
+        char b[8];
+        const char *st = pt_state(&i, b, sizeof b);
+        if (i.step == CVPT_STEP_RUN)
+            rowf(r, i.states ? C_LGREEN : C_LYELLOW, "P%d T:%s %u.%u %lu/S", n + 1, cvpad_kind(n), i.daddr, i.idx,
+                 (unsigned long)rate[n]);
+        else
+            rowf(r, i.step == CVPT_STEP_GAVE_UP ? C_LRED : C_LYELLOW, "P%d T:%s %s T%u", n + 1, cvpad_kind(n), st,
+                 i.tries);
+        return;
+    }
+    if (i.driver == CVPAD_SWITCH2 && i.step != SW2PRO_RUN) {      // its start, while it isn't done
+        rowf(r, i.step == SW2PRO_GAVE_UP ? C_LRED : C_LYELLOW, "P%d SW2 %u.%u %.11s T%u R%lu", n + 1, i.daddr, i.idx,
+             sw2pro_step_name(i.step), i.tries, (unsigned long)i.restarts);
+        return;
+    }
+    const char *kind = i.driver == CVPAD_SWITCH    ? "SWITCH"
+                       : i.driver == CVPAD_SWITCH2 ? "SW2"
+                       : i.driver == CVPAD_XINPUT  ? xi_name[i.xtype < 5 ? i.xtype : 0]
+                                                   : "HID";
     rowf(r, i.states ? C_LGREEN : C_LYELLOW, "P%d %s %u.%u %04X:%04X %lu/S", n + 1, kind, i.daddr, i.idx, i.vid, i.pid,
          (unsigned long)rate[n]);
 }
@@ -711,8 +778,18 @@ static void pad_rows(int n, int r0) {
         for (int k = 1; k < 6; k++) rowf(r0 + k, C_GRAY, "%s", "");
         return;
     }
-    const bool sw = i.driver == CVPAD_SWITCH, xi = i.driver == CVPAD_XINPUT;
-    if (sw) {
+    const bool sw = i.driver == CVPAD_SWITCH, xi = i.driver == CVPAD_XINPUT, s2 = i.driver == CVPAD_SWITCH2,
+               pt = i.driver == CVPAD_TABLE;
+    char stb[8];
+    if (pt) {                           // T: and the entry's name: the firmware's table took it
+        rowf(r0, i.step == CVPT_STEP_RUN ? C_LGREEN : i.step == CVPT_STEP_GAVE_UP ? C_LRED : C_LYELLOW,
+             "P%d T:%s %u.%u %s", n + 1, cvpad_kind(n), i.daddr, i.idx, pt_state(&i, stb, sizeof stb));
+    } else if (s2) {
+        const bool ready = i.step == SW2PRO_RUN;
+        rowf(r0, ready ? C_LGREEN : i.step == SW2PRO_GAVE_UP ? C_LRED : C_LYELLOW, "P%d SW2 %u.%u %.11s T%u R%lu",
+             n + 1, i.daddr, i.idx, ready && !i.calibrated ? "READY NOCAL" : sw2pro_step_name(i.step), i.tries,
+             (unsigned long)i.restarts);
+    } else if (sw) {
         const bool ready = i.step == SWPRO_RUN;
         rowf(r0, ready ? C_LGREEN : C_LYELLOW, "P%d SWITCH %u.%u %.11s T%u R%lu", n + 1, i.daddr, i.idx,
              ready && !i.calibrated ? "READY NOCAL" : swpro_step_name(i.step), i.tries, (unsigned long)i.restarts);
@@ -726,7 +803,38 @@ static void pad_rows(int n, int r0) {
     const uint32_t age = (i.now_us - i.last_us) / 1000;
     rowf(r0 + 1, C_WHITE, "RPT %3lu/S GAP %3luMS AGE %3luMS", (unsigned long)rate[n],
          (unsigned long)MIN(gap_shown[n] / 1000, 999u), (unsigned long)MIN(age, 999u));
-    if (sw) {
+    if (pt) {
+        const uint8_t *t = cvpt_table();
+        rowf(r0 + 2, C_WHITE, "T%u OK:%lu RE:%lu ?:%lu L%u", t ? cvpt_u16(t + 16) : 0, (unsigned long)i.by_id[0],
+             (unsigned long)i.by_id[1], (unsigned long)i.by_id[3], i.player);
+        char took[12] = "-";              // the start's length, once it is done
+        if (i.step == CVPT_STEP_RUN)
+            snprintf(took, sizeof took, "%lu.%02luS", (unsigned long)(i.start_us / 1000000),
+                     (unsigned long)(i.start_us / 10000 % 100));
+        // as a Switch 2 Pro's: [0] the step whose reply last didn't come, [1] replies that didn't come,
+        // [2] replies not the step's, [3] vendor transfers failed (cvpad.h)
+        if (i.result[1])
+            rowf(r0 + 3, C_LYELLOW, "ST %s O%lu NR%u S%u T%u R%lu", took, (unsigned long)MIN(i.sent, 999u), i.result[1],
+                 i.result[0] + 1, i.tries, (unsigned long)i.restarts);
+        else
+            rowf(r0 + 3, C_WHITE, "ST %s O%lu E%u B%lu ?%u R%lu", took, (unsigned long)MIN(i.sent, 999u), i.result[3],
+                 (unsigned long)MIN(i.send_busy, 99999u), i.result[2], (unsigned long)i.restarts);
+    } else if (s2) {
+        rowf(r0 + 2, C_WHITE, "09:%lu RE:%lu ?:%lu L%u", (unsigned long)i.by_id[0], (unsigned long)i.by_id[1],
+             (unsigned long)i.by_id[3], i.player);
+        char took[12] = "-";              // the start's length, once it is done
+        if (i.step == SW2PRO_RUN)
+            snprintf(took, sizeof took, "%lu.%02luS", (unsigned long)(i.start_us / 1000000),
+                     (unsigned long)(i.start_us / 10000 % 100));
+        // result: [0] the step whose reply last didn't come, [1] replies that didn't come,
+        // [2] replies not the step's, [3] bulk transfers failed (cvpad.h)
+        if (i.result[1])
+            rowf(r0 + 3, C_LYELLOW, "ST %s O%lu NR%u %.11s", took, (unsigned long)MIN(i.sent, 999u), i.result[1],
+                 sw2pro_step_name(i.result[0]));
+        else
+            rowf(r0 + 3, C_WHITE, "ST %s O%lu E%u B%lu ?%u", took, (unsigned long)MIN(i.sent, 999u), i.result[3],
+                 (unsigned long)MIN(i.send_busy, 99999u), i.result[2]);
+    } else if (sw) {
         rowf(r0 + 2, C_WHITE, "30:%lu 21:%lu 81:%lu ?:%lu", (unsigned long)i.by_id[0], (unsigned long)i.by_id[1],
              (unsigned long)i.by_id[2], (unsigned long)i.by_id[3]);
         char st[9];
@@ -763,9 +871,13 @@ static void pad_rows(int n, int r0) {
     o = b + 3;
     for (int k = 0; k < GP_BUTTONS; k++)
         if (i.pad.buttons >> k & 1) o += sprintf(o, " %s", name[k]);
+    // a Switch 2 Pro's buttons that gamepad.h has no place for (games don't get them)
+    if (i.extra & SW2PRO_X_C) o += sprintf(o, " C");
+    if (i.extra & SW2PRO_X_GL) o += sprintf(o, " GL");
+    if (i.extra & SW2PRO_X_GR) o += sprintf(o, " GR");
     if (!i.live) rowf(r0 + 5, C_GRAY, "%s", "NO STATE READ YET");
     else if (!i.states && !i.pad.buttons) rowf(r0 + 5, C_GRAY, "%s", "AT REST TILL IT SENDS ONE");
-    else if (i.pad.buttons) rowf(r0 + 5, C_LYELLOW, "%s", b);
+    else if (i.pad.buttons || i.extra) rowf(r0 + 5, C_LYELLOW, "%s", b);
     else rowf(r0 + 5, C_GRAY, "STK %5d %5d %5d %5d", i.pad.lx, i.pad.ly, i.pad.rx, i.pad.ry);
 }
 
