@@ -66,5 +66,5 @@ target_include_directories(paddiag PRIVATE ${PARROTCART_SDK}/sdk/cvpad_tusb)
 target_link_options(paddiag PRIVATE "LINKER:--wrap=hcd_edpt_open,--wrap=hcd_edpt_xfer,--wrap=hcd_device_close,--wrap=hcd_event_handler")
 pico_enable_stdio_usb(paddiag 0)
 pico_enable_stdio_uart(paddiag 0)
-cvcart_plugin(paddiag ID ${PADDIAG_ID} NAME ${PADDIAG_NAME} VERSION 0.1.14 BY "Parrot Cart"
+cvcart_plugin(paddiag ID ${PADDIAG_ID} NAME ${PADDIAG_NAME} VERSION 0.1.15 BY "Parrot Cart"
               USES usb-host ICON src/paddiag_icon.txt FILE ${PADDIAG_FILE} README CART-README.md)
